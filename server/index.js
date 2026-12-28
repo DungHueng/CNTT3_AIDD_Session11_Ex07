@@ -3,7 +3,7 @@ import {existsSync, readFileSync, statSync} from 'node:fs';
 import {createServer} from 'node:http';
 import {extname, join, resolve, sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {generateWeeklyDates} from '../src/date.js';
+import {formatDateVN, generateWeeklyDates} from '../src/date.js';
 import {db} from './db.js';
 
 const distDir = resolve(fileURLToPath(new URL('../dist', import.meta.url)));
@@ -121,10 +121,19 @@ createServer(async (request, response) => {
     const clashStmt = db.prepare(
       "SELECT id FROM bookings WHERE room_id = ? AND date = ? AND status = 'booked' AND start_time < ? AND end_time > ?",
     );
+    const ownerClashStmt = db.prepare(
+      "SELECT id FROM bookings WHERE owner = ? AND room_id <> ? AND date = ? AND status = 'booked' AND start_time < ? AND end_time > ?",
+    );
 
     if (!repeatWeekly) {
       const clash = clashStmt.get(roomId, date, endTime, startTime);
       if (clash) return send(response, 409, {error: 'Phòng đã có người đặt trong giờ này'});
+      const ownerClash = ownerClashStmt.get(owner, roomId, date, endTime, startTime);
+      if (ownerClash) {
+        return send(response, 409, {
+          error: 'Bạn đã có một lịch đặt phòng khác trong khoảng thời gian này. Vui lòng chọn khung giờ khác.',
+        });
+      }
       db.prepare("INSERT INTO bookings (room_id, owner, title, date, start_time, end_time, status) VALUES (?, ?, ?, ?, ?, ?, 'booked')").run(
         roomId, owner, title, date, startTime, endTime,
       );
@@ -148,6 +157,19 @@ createServer(async (request, response) => {
 
     if (availableDates.length === 0) {
       return send(response, 409, {error: 'Tất cả các tuần được chọn đều đã có lịch đặt'});
+    }
+
+    const ownerConflictDates = [];
+    for (const candidateDate of candidateDates) {
+      if (ownerClashStmt.get(owner, roomId, candidateDate, endTime, startTime)) {
+        ownerConflictDates.push(candidateDate);
+      }
+    }
+    if (ownerConflictDates.length > 0) {
+      return send(response, 409, {
+        error: `Bạn đã có lịch đặt phòng khác trùng giờ vào ngày ${ownerConflictDates.map(formatDateVN).join(', ')}. Chưa đặt buổi nào trong chuỗi, vui lòng chọn khung giờ khác.`,
+        conflictDates: ownerConflictDates,
+      });
     }
 
     if (conflictDates.length > 0 && !skipConflicts) {
