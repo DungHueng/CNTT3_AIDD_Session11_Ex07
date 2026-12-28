@@ -9,6 +9,11 @@ import {db} from './db.js';
 const distDir = resolve(fileURLToPath(new URL('../dist', import.meta.url)));
 const port = Number(process.env.PORT) || 5191;
 
+// Lịch còn hiệu lực chồng lên [bắt đầu, kết thúc) trong một ngày. Tham số: ngày, giờ kết thúc, giờ bắt đầu.
+const BOOKED_OVERLAP = "date = ? AND status = 'booked' AND start_time < ? AND end_time > ?";
+const roomClashStmt = db.prepare(`SELECT id FROM bookings WHERE room_id = ? AND ${BOOKED_OVERLAP}`);
+const otherRoomClashStmt = db.prepare(`SELECT id FROM bookings WHERE owner = ? AND room_id <> ? AND ${BOOKED_OVERLAP}`);
+
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -118,18 +123,12 @@ createServer(async (request, response) => {
       return send(response, 400, {error: 'Thông tin chưa hợp lệ'});
     }
 
-    const clashStmt = db.prepare(
-      "SELECT id FROM bookings WHERE room_id = ? AND date = ? AND status = 'booked' AND start_time < ? AND end_time > ?",
-    );
-    const ownerClashStmt = db.prepare(
-      "SELECT id FROM bookings WHERE owner = ? AND room_id <> ? AND date = ? AND status = 'booked' AND start_time < ? AND end_time > ?",
-    );
+    const isRoomTaken = (day) => Boolean(roomClashStmt.get(roomId, day, endTime, startTime));
+    const holdsOtherRoom = (day) => Boolean(otherRoomClashStmt.get(owner, roomId, day, endTime, startTime));
 
     if (!repeatWeekly) {
-      const clash = clashStmt.get(roomId, date, endTime, startTime);
-      if (clash) return send(response, 409, {error: 'Phòng đã có người đặt trong giờ này'});
-      const ownerClash = ownerClashStmt.get(owner, roomId, date, endTime, startTime);
-      if (ownerClash) {
+      if (isRoomTaken(date)) return send(response, 409, {error: 'Phòng đã có người đặt trong giờ này'});
+      if (holdsOtherRoom(date)) {
         return send(response, 409, {
           error: 'Bạn đã có một lịch đặt phòng khác trong khoảng thời gian này. Vui lòng chọn khung giờ khác.',
         });
@@ -145,26 +144,14 @@ createServer(async (request, response) => {
     }
 
     const candidateDates = generateWeeklyDates(date, weeks);
-    const conflictDates = [];
-    const availableDates = [];
-    for (const candidateDate of candidateDates) {
-      if (clashStmt.get(roomId, candidateDate, endTime, startTime)) {
-        conflictDates.push(candidateDate);
-      } else {
-        availableDates.push(candidateDate);
-      }
-    }
+    const conflictDates = candidateDates.filter(isRoomTaken);
+    const availableDates = candidateDates.filter((day) => !conflictDates.includes(day));
 
     if (availableDates.length === 0) {
       return send(response, 409, {error: 'Tất cả các tuần được chọn đều đã có lịch đặt'});
     }
 
-    const ownerConflictDates = [];
-    for (const candidateDate of candidateDates) {
-      if (ownerClashStmt.get(owner, roomId, candidateDate, endTime, startTime)) {
-        ownerConflictDates.push(candidateDate);
-      }
-    }
+    const ownerConflictDates = candidateDates.filter(holdsOtherRoom);
     if (ownerConflictDates.length > 0) {
       return send(response, 409, {
         error: `Bạn đã có lịch đặt phòng khác trùng giờ vào ngày ${ownerConflictDates.map(formatDateVN).join(', ')}. Chưa đặt buổi nào trong chuỗi, vui lòng chọn khung giờ khác.`,
